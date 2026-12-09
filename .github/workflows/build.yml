@@ -2,24 +2,15 @@ name: Build GingerHub APK
 
 on:
   push:
-    paths:
-      - '*.zip'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      NDK_HOME: /tmp/android-ndk-r10e
-      SDK_ROOT: /tmp/android-sdk
-      BUILD_TOOLS: /tmp/android-sdk/build-tools/23.0.3
-      ANDROID_JAR: /tmp/android-sdk/platforms/android-10/android.jar
-      MBEDTLS_DIR: /tmp/mbedtls-2.28.9
-      CACERT_PEM: /tmp/cacert.pem
-      OUT_DIR: ${{ github.workspace }}/dist
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Set up Temurin JDK 8
         uses: actions/setup-java@v4
@@ -27,73 +18,91 @@ jobs:
           distribution: temurin
           java-version: '8'
 
-      - name: 32-bit libs for legacy aapt / zipalign (best effort)
-        continue-on-error: true
+      - name: Install 32-bit libs (Build-Tools 23.0.3 ships 32-bit aapt/zipalign)
         run: |
           sudo dpkg --add-architecture i386
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libc6:i386 libstdc++6:i386 zlib1g:i386
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq libc6:i386 libstdc++6:i386 zlib1g:i386 unzip curl bzip2
 
-      - name: Unpack source zip into ./work
+      - name: Unzip source archive(s) into ./work
         run: |
           shopt -s nullglob
-          zips=(*.zip)
-          if [ ${#zips[@]} -eq 0 ]; then echo "No *.zip in repository root"; exit 1; fi
           mkdir -p work
-          for z in "${zips[@]}"; do unzip -o -q "$z" -d ./work; done
-          find ./work -name AndroidManifest.xml
-
-      - name: Android NDK r10e (/tmp)
-        run: |
-          cd /tmp
-          curl -fsSL -o ndk.bin https://dl.google.com/android/ndk/android-ndk-r10e-linux-x86_64.bin
-          chmod +x ndk.bin
-          ./ndk.bin -y > /dev/null
-          test -x /tmp/android-ndk-r10e/ndk-build
-
-      - name: Android SDK Platform 10 + Build-Tools 23.0.3 (/tmp)
-        run: |
-          mkdir -p /tmp/android-sdk/build-tools /tmp/android-sdk/platforms /tmp/dl
-          cd /tmp/dl
-          fetch_zip() { # url dest
-            rm -rf x && mkdir x
-            curl -fsSL -o x.zip "$1" && unzip -q x.zip -d x || return 1
-            d=$(find x -mindepth 1 -maxdepth 1 -type d | head -n 1)
-            mv "$d" "$2"
-          }
-          fetch_zip https://dl.google.com/android/repository/build-tools_r23.0.3-linux.zip /tmp/android-sdk/build-tools/23.0.3 || echo "direct build-tools download failed"
-          fetch_zip https://dl.google.com/android/repository/android-2.3.3_r02-linux.zip /tmp/android-sdk/platforms/android-10 || echo "direct platform download failed"
-          if [ ! -f "$ANDROID_JAR" ] || [ ! -e "$BUILD_TOOLS/aapt" ]; then
-            echo "Falling back to sdkmanager"
-            curl -fsSL -o cmd.zip https://dl.google.com/android/repository/commandlinetools-linux-6858069_latest.zip
-            rm -rf cmd && mkdir cmd && unzip -q cmd.zip -d cmd
-            mkdir -p /tmp/android-sdk/cmdline-tools
-            mv cmd/cmdline-tools /tmp/android-sdk/cmdline-tools/latest
-            yes | /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk "platforms;android-10" "build-tools;23.0.3" || true
+          zips=(./*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "::error::No *.zip found in the repository root"; exit 1
           fi
-          chmod +x "$BUILD_TOOLS"/* 2>/dev/null || true
-          ls -l "$ANDROID_JAR" "$BUILD_TOOLS/aapt" "$BUILD_TOOLS/zipalign" "$BUILD_TOOLS/dx"
+          for z in "${zips[@]}"; do
+            echo "Extracting $z"
+            unzip -o -q "$z" -d ./work
+          done
 
-      - name: mbedTLS 2.28.9 (/tmp)
+      - name: Locate project root
+        run: |
+          MANIFEST=$(find ./work -name "AndroidManifest.xml" | head -n 1)
+          [ -n "$MANIFEST" ] || { echo "::error::AndroidManifest.xml not found"; exit 1; }
+          echo "PROJECT_DIR=$(dirname "$MANIFEST")" >> "$GITHUB_ENV"
+          echo "Project root: $(dirname "$MANIFEST")"
+
+      - name: Android NDK r10e (in /tmp)
         run: |
           cd /tmp
-          for u in \
-            https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-2.28.9/mbedtls-2.28.9.tar.bz2 \
-            https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/mbedtls-2.28.9.tar.gz \
-            https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v2.28.9.tar.gz; do
-            if curl -fsSL -o mbedtls.tar "$u" && [ -s mbedtls.tar ]; then break; fi
-            rm -f mbedtls.tar
-          done
-          test -s mbedtls.tar
-          mkdir -p "$MBEDTLS_DIR"
-          tar xf mbedtls.tar -C "$MBEDTLS_DIR" --strip-components=1
-          test -f "$MBEDTLS_DIR/library/ssl_tls.c"
+          if curl -fsSL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r10e-linux-x86_64.zip; then
+            unzip -q ndk.zip
+          else
+            curl -fsSL -o ndk.bin https://dl.google.com/android/ndk/android-ndk-r10e-linux-x86_64.bin
+            chmod +x ndk.bin && ./ndk.bin -y > /dev/null
+          fi
+          test -x /tmp/android-ndk-r10e/ndk-build
+          echo "NDK_ROOT=/tmp/android-ndk-r10e" >> "$GITHUB_ENV"
 
-      - name: Build (auto-detect project root, run build.sh)
+      - name: Android SDK Platform 10 + Build-Tools 23.0.3 (in /tmp)
         run: |
-          ROOT_MANIFEST=$(find ./work -name "AndroidManifest.xml" | head -n 1)
-          test -n "$ROOT_MANIFEST"
-          cd "$(dirname "$ROOT_MANIFEST")"
+          SDK=/tmp/android-sdk
+          mkdir -p "$SDK"
+          curl -fsSL -o /tmp/sdk-tools.zip https://dl.google.com/android/repository/tools_r25.2.5-linux.zip
+          unzip -q /tmp/sdk-tools.zip -d "$SDK"
+          yes | "$SDK/tools/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/tools/bin/sdkmanager" "platforms;android-10" "build-tools;23.0.3" || true
+          if [ ! -f "$SDK/platforms/android-10/android.jar" ]; then
+            curl -fsSL -o /tmp/p10.zip https://dl.google.com/android/repository/android-2.3.3_r02-linux.zip
+            mkdir -p /tmp/p10 "$SDK/platforms/android-10"
+            unzip -q /tmp/p10.zip -d /tmp/p10
+            mv /tmp/p10/*/* "$SDK/platforms/android-10/"
+          fi
+          if [ ! -x "$SDK/build-tools/23.0.3/aapt" ]; then
+            curl -fsSL -o /tmp/bt.zip https://dl.google.com/android/repository/build-tools_r23.0.3-linux.zip
+            mkdir -p /tmp/bt "$SDK/build-tools/23.0.3"
+            unzip -q /tmp/bt.zip -d /tmp/bt
+            mv /tmp/bt/*/* "$SDK/build-tools/23.0.3/"
+          fi
+          test -f "$SDK/platforms/android-10/android.jar"
+          test -x "$SDK/build-tools/23.0.3/aapt"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: mbedTLS 2.28.9 (in /tmp)
+        run: |
+          mkdir -p /tmp/mbedtls
+          URLS=(
+            "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-2.28.9/mbedtls-2.28.9.tar.bz2"
+            "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/mbedtls-2.28.9.tar.gz"
+            "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v2.28.9.tar.gz"
+          )
+          for u in "${URLS[@]}"; do
+            if curl -fsSL -o /tmp/mbedtls-src.tar "$u"; then
+              rm -rf /tmp/mbedtls/*
+              if tar -xf /tmp/mbedtls-src.tar -C /tmp/mbedtls --strip-components=1 && [ -d /tmp/mbedtls/library ]; then
+                break
+              fi
+            fi
+          done
+          test -d /tmp/mbedtls/library
+          echo "MBEDTLS_DIR=/tmp/mbedtls" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        run: |
+          export OUTPUT_DIR="$GITHUB_WORKSPACE/dist"
+          cd "$PROJECT_DIR"
           chmod +x build.sh && ./build.sh
 
       - name: Upload APK
